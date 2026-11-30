@@ -1,18 +1,111 @@
-name: Publish research notebooks
+name: Validate and publish research
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
-  pages: write
-  id-token: write
+
 concurrency:
   group: research-pages
   cancel-in-progress: true
+
 jobs:
-  deploy:
+  validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      deploy: ${{ steps.pages.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate committed research edition
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, unquote
+
+          root = Path("research").resolve()
+          for name in ("index.html", "report.html", "notebooks.html", "report.md", "style.css"):
+              path = root / name
+              if not path.is_file() or not path.stat().st_size:
+                  raise SystemExit(f"Missing or empty required report file: {name}")
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.refs = []
+              def handle_starttag(self, tag, attrs):
+                  for key, value in attrs:
+                      if key in ("src", "href") and value:
+                          self.refs.append(value)
+
+          errors = []
+          for page in sorted(root.rglob("*.html")):
+              parser = Links()
+              parser.feed(page.read_text(encoding="utf-8"))
+              for value in parser.refs:
+                  url = urlsplit(value)
+                  if url.scheme or url.netloc or not url.path:
+                      continue
+                  target = (root / unquote(url.path).lstrip("/") if url.path.startswith("/")
+                            else page.parent / unquote(url.path)).resolve()
+                  if not target.is_relative_to(root):
+                      errors.append(f"{page.relative_to(root)}: link escapes site: {value}")
+                  elif not target.exists():
+                      errors.append(f"{page.relative_to(root)}: missing local link: {value}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("Research edition exists and local HTML links resolve.")
+          PY
+      - name: Package browser-ready report
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-edition
+          path: research/
+          if-no-files-found: error
+          include-hidden-files: true
+      - name: Check Pages configuration
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -o "${RUNNER_TEMP}/pages.json" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pages")
+          if [[ "$status" == "404" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Pages site is not configured or accessible. Report validated and available as the research-edition artifact; live deployment not performed."
+            echo "### Live deployment not performed: Pages is not configured or accessible." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$status" == "200" ]]; then
+            build_type=$(python -c 'import json,sys; print(json.load(open(sys.argv[1])).get("build_type", ""))' "${RUNNER_TEMP}/pages.json")
+            if [[ "$build_type" == "workflow" ]]; then
+              echo "deploy=true" >> "$GITHUB_OUTPUT"
+              echo "### Pages is configured for GitHub Actions." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Pages uses a different publishing source; switch Settings > Pages to GitHub Actions to enable this deployment."
+              echo "### Live deployment not performed: Pages uses a different source." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::error::Unexpected Pages API response HTTP $status. Investigate permissions or service availability."
+            exit 1
+          fi
+
+  deploy:
+    needs: validate
+    if: needs.validate.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
